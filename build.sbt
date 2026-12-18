@@ -36,6 +36,8 @@ libraryDependencies += "com.github.scopt" %% "scopt" % "3.7.1"
 
 libraryDependencies += "com.twitter" %% "util-jvm" % "6.45.0" % "provided"
 
+libraryDependencies += "org.apache.iceberg" % "iceberg-spark-runtime-3.5_2.12" % "1.10.2" % "provided"
+
 libraryDependencies += "org.scalatest" %% "scalatest" % "3.0.5" % "test"
 
 libraryDependencies += "org.yaml" % "snakeyaml" % "1.23"

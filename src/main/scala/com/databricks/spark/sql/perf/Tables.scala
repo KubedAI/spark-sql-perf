@@ -21,10 +21,13 @@ import java.util.concurrent.LinkedBlockingQueue
 import scala.collection.immutable.Stream
 import scala.sys.process._
 
+import org.apache.iceberg.catalog.TableIdentifier
+import org.apache.iceberg.spark.Spark3Util
 import org.slf4j.LoggerFactory
 
 import org.apache.spark.SparkContext
 import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.{DataFrame, Row, SQLContext, SaveMode}
@@ -244,7 +247,7 @@ abstract class Tables(sqlContext: SQLContext, scaleFactor: String,
         }
       }
       if (format == "iceberg") {
-        writeIcebergTable(prepared, icebergNamespace, icebergTable, computeStats)
+        writeIcebergTable(prepared, icebergNamespace, overwrite, computeStats)
       } else {
         val writer = prepared.write
         writer.format(format).mode(mode)
@@ -261,12 +264,18 @@ abstract class Tables(sqlContext: SQLContext, scaleFactor: String,
     private def writeIcebergTable(
         data: DataFrame,
         icebergNamespace: String,
-        icebergTable: String,
+        overwrite: Boolean,
         computeStats: Boolean): Unit = {
+      val Array(catalogName, namespace) = icebergNamespace.split('.')
+      val icebergTable = s"$icebergNamespace.$name"
       println(s"Generating Iceberg table $icebergTable.")
       log.info(s"Generating Iceberg table $icebergTable.")
-      // PURGE deletes the old data files, the same as a Parquet overwrite deletes the old path.
-      sqlContext.sql(s"DROP TABLE IF EXISTS $icebergTable PURGE")
+      if (overwrite) {
+        // Spark DROP TABLE ... PURGE sends purge=false to the Iceberg catalog, and S3TablesCatalog
+        // rejects that. purge=true also deletes the old data files, the same as a Parquet overwrite.
+        Spark3Util.loadIcebergCatalog(sqlContext.sparkSession, catalogName)
+          .dropTable(TableIdentifier.of(namespace, name), true)
+      }
       val writer = data.writeTo(icebergTable)
         .using("iceberg")
         .tableProperty("format-version", "2")
@@ -277,16 +286,21 @@ abstract class Tables(sqlContext: SQLContext, scaleFactor: String,
       if (partitionColumns.nonEmpty) {
         writer.partitionedBy(col(partitionColumns.head), partitionColumns.tail.map(col): _*)
       }
-      writer.create()
+      try {
+        writer.create()
+      } catch {
+        case _: TableAlreadyExistsException if !overwrite =>
+          println(s"Skipping table $icebergTable because another job created it.")
+          log.info(s"Skipping table $icebergTable because another job created it.")
+          return
+      }
 
       if (computeStats) {
-        val catalog = icebergNamespace.split('.').head
-        val tableInCatalog = icebergTable.stripPrefix(s"$catalog.")
         println(s"Computing statistics for Iceberg table $icebergTable.")
         log.info(s"Computing statistics for Iceberg table $icebergTable.")
-        sqlContext.sql(s"CALL $catalog.system.compute_table_stats(table => '$tableInCatalog')")
+        sqlContext.sql(s"CALL $catalogName.system.compute_table_stats(table => '$namespace.$name')")
         if (partitionColumns.nonEmpty) {
-          sqlContext.sql(s"CALL $catalog.system.compute_partition_stats(table => '$tableInCatalog')")
+          sqlContext.sql(s"CALL $catalogName.system.compute_partition_stats(table => '$namespace.$name')")
         }
       }
     }
@@ -352,7 +366,7 @@ abstract class Tables(sqlContext: SQLContext, scaleFactor: String,
       icebergNamespace: String = "",
       computeStats: Boolean = false): Unit = {
     if (format == "iceberg") {
-      require(icebergNamespace.contains("."),
+      require(icebergNamespace.matches("[^.]+\\.[^.]+"),
         s"Iceberg format requires icebergNamespace as <catalog>.<namespace>, got '$icebergNamespace'")
       sqlContext.sql(s"CREATE NAMESPACE IF NOT EXISTS $icebergNamespace")
     }
