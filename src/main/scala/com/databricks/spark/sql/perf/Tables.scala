@@ -21,13 +21,16 @@ import java.util.concurrent.LinkedBlockingQueue
 import scala.collection.immutable.Stream
 import scala.sys.process._
 
+import org.apache.iceberg.catalog.TableIdentifier
+import org.apache.iceberg.spark.Spark3Util
 import org.slf4j.LoggerFactory
 
 import org.apache.spark.SparkContext
 import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
-import org.apache.spark.sql.{Row, SQLContext, SaveMode}
+import org.apache.spark.sql.{DataFrame, Row, SQLContext, SaveMode}
 
 
 /**
@@ -174,14 +177,24 @@ abstract class Tables(sqlContext: SQLContext, scaleFactor: String,
       overwrite: Boolean,
       clusterByPartitionColumns: Boolean,
       filterOutNullPartitionValues: Boolean,
-      numPartitions: Int): Unit = {
+      numPartitions: Int,
+      icebergNamespace: String = "",
+      computeStats: Boolean = false): Unit = {
+      val icebergTable = s"$icebergNamespace.$name"
+      // Do the check before generation: the coalesce branch below runs dsdgen to count rows.
+      if (format == "iceberg" && !overwrite &&
+          sqlContext.sparkSession.catalog.tableExists(icebergTable)) {
+        println(s"Skipping table $icebergTable because it already exists.")
+        log.info(s"Skipping table $icebergTable because it already exists.")
+        return
+      }
       val mode = if (overwrite) SaveMode.Overwrite else SaveMode.Ignore
 
       val data = df(format != "text", numPartitions)
       val tempTableName = s"${name}_text"
       data.createOrReplaceTempView(tempTableName)
 
-      val writer = if (partitionColumns.nonEmpty) {
+      val prepared: DataFrame = if (partitionColumns.nonEmpty) {
         if (clusterByPartitionColumns) {
           val columnString = data.schema.fields.map { field =>
             field.name
@@ -206,9 +219,9 @@ abstract class Tables(sqlContext: SQLContext, scaleFactor: String,
           val grouped = sqlContext.sql(query)
           println(s"Pre-clustering with partitioning columns with query $query.")
           log.info(s"Pre-clustering with partitioning columns with query $query.")
-          grouped.write
+          grouped
         } else {
-          data.write
+          data
         }
       } else {
         // treat non-partitioned tables as "one partition" that we want to coalesce
@@ -225,22 +238,71 @@ abstract class Tables(sqlContext: SQLContext, scaleFactor: String,
             val numFiles = (numRows.toDouble/maxRecordPerFile).ceil.toInt
             println(s"Coalescing into $numFiles files")
             log.info(s"Coalescing into $numFiles files")
-            data.coalesce(numFiles).write
+            data.coalesce(numFiles)
           } else {
-            data.coalesce(1).write
+            data.coalesce(1)
           }
         } else {
-          data.write
+          data
         }
       }
-      writer.format(format).mode(mode)
-      if (partitionColumns.nonEmpty) {
-        writer.partitionBy(partitionColumns : _*)
+      if (format == "iceberg") {
+        writeIcebergTable(prepared, icebergNamespace, overwrite, computeStats)
+      } else {
+        val writer = prepared.write
+        writer.format(format).mode(mode)
+        if (partitionColumns.nonEmpty) {
+          writer.partitionBy(partitionColumns : _*)
+        }
+        println(s"Generating table $name in database to $location with save mode $mode.")
+        log.info(s"Generating table $name in database to $location with save mode $mode.")
+        writer.save(location)
       }
-      println(s"Generating table $name in database to $location with save mode $mode.")
-      log.info(s"Generating table $name in database to $location with save mode $mode.")
-      writer.save(location)
       sqlContext.dropTempTable(tempTableName)
+    }
+
+    private def writeIcebergTable(
+        data: DataFrame,
+        icebergNamespace: String,
+        overwrite: Boolean,
+        computeStats: Boolean): Unit = {
+      val Array(catalogName, namespace) = icebergNamespace.split('.')
+      val icebergTable = s"$icebergNamespace.$name"
+      println(s"Generating Iceberg table $icebergTable.")
+      log.info(s"Generating Iceberg table $icebergTable.")
+      if (overwrite) {
+        // Spark DROP TABLE ... PURGE sends purge=false to the Iceberg catalog, and S3TablesCatalog
+        // rejects that. purge=true also deletes the old data files, the same as a Parquet overwrite.
+        Spark3Util.loadIcebergCatalog(sqlContext.sparkSession, catalogName)
+          .dropTable(TableIdentifier.of(namespace, name), true)
+      }
+      val writer = data.writeTo(icebergTable)
+        .using("iceberg")
+        .tableProperty("format-version", "2")
+        .tableProperty("write.format.default", "parquet")
+        .tableProperty("write.parquet.compression-codec", "snappy")
+        // The caller already did the DISTRIBUTE BY or coalesce step. Iceberg must not shuffle again.
+        .tableProperty("write.distribution-mode", "none")
+      if (partitionColumns.nonEmpty) {
+        writer.partitionedBy(col(partitionColumns.head), partitionColumns.tail.map(col): _*)
+      }
+      try {
+        writer.create()
+      } catch {
+        case _: TableAlreadyExistsException if !overwrite =>
+          println(s"Skipping table $icebergTable because another job created it.")
+          log.info(s"Skipping table $icebergTable because another job created it.")
+          return
+      }
+
+      if (computeStats) {
+        println(s"Computing statistics for Iceberg table $icebergTable.")
+        log.info(s"Computing statistics for Iceberg table $icebergTable.")
+        sqlContext.sql(s"CALL $catalogName.system.compute_table_stats(table => '$namespace.$name')")
+        if (partitionColumns.nonEmpty) {
+          sqlContext.sql(s"CALL $catalogName.system.compute_partition_stats(table => '$namespace.$name')")
+        }
+      }
     }
 
     def createExternalTable(location: String, format: String, databaseName: String,
@@ -300,7 +362,14 @@ abstract class Tables(sqlContext: SQLContext, scaleFactor: String,
       clusterByPartitionColumns: Boolean,
       filterOutNullPartitionValues: Boolean,
       tableFilter: String = "",
-      numPartitions: Int = 100): Unit = {
+      numPartitions: Int = 100,
+      icebergNamespace: String = "",
+      computeStats: Boolean = false): Unit = {
+    if (format == "iceberg") {
+      require(icebergNamespace.matches("[^.]+\\.[^.]+"),
+        s"Iceberg format requires icebergNamespace as <catalog>.<namespace>, got '$icebergNamespace'")
+      sqlContext.sql(s"CREATE NAMESPACE IF NOT EXISTS $icebergNamespace")
+    }
     var tablesToBeGenerated = if (partitionTables) {
       tables
     } else {
@@ -317,7 +386,7 @@ abstract class Tables(sqlContext: SQLContext, scaleFactor: String,
     tablesToBeGenerated.foreach { table =>
       val tableLocation = s"$location/${table.name}"
       table.genData(tableLocation, format, overwrite, clusterByPartitionColumns,
-        filterOutNullPartitionValues, numPartitions)
+        filterOutNullPartitionValues, numPartitions, icebergNamespace, computeStats)
     }
   }
 
